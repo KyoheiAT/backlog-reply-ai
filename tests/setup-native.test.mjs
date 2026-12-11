@@ -133,12 +133,91 @@ test('an existing foreign registration is neither overwritten nor removed', { sk
   try {
     const foreign = 'C:\\Another workspace\\.native-host\\com.backlog_ai.reply.json';
     const mock = mockCommands({ 32: foreign });
-    await assert.rejects(setupNative({ extensionId: ID }, dependencies(files.root, mock.run)), /別のフォルダー/);
+    await assert.rejects(setupNative({ extensionId: ID }, dependencies(files.root, mock.run, {
+      statPath: async () => ({}),
+    })), /別のフォルダー/);
     const result = await setupNative({ uninstall: true }, dependencies(files.root, mock.run));
     assert.equal(result.uninstalled, false);
     assert.equal(result.preservedOtherRegistration, true);
     assert.equal(mock.registry.get('32'), foreign);
     assert.ok(mock.calls.every(call => call.args.includes('-EncodedCommand')));
+  } finally { await files.cleanup(); }
+});
+
+test('setup replaces registrations for deleted workspaces in both registry views', { skip: process.platform !== 'win32' }, async () => {
+  const files = await fixture();
+  try {
+    const oldWorkspace = path.join(files.root, 'deleted workspace');
+    const stale = path.join(oldWorkspace, '.native-host', `${HOST_NAME}.json`);
+    const mock = mockCommands({ 32: stale, 64: stale });
+    const result = await setupNative({ extensionId: ID }, dependencies(files.root, mock.run));
+    assert.equal(mock.registry.get('32'), result.manifestPath);
+    assert.equal(mock.registry.has('64'), false);
+    assert.ok(mock.calls.some(call => call.args[0] === 'delete' && call.args.includes('/reg:64')));
+    assert.deepEqual(JSON.parse(await readFile(result.manifestPath, 'utf8')).allowed_origins, [`chrome-extension://${ID}/`]);
+  } finally { await files.cleanup(); }
+});
+
+test('a missing manifest in an existing workspace and filesystem errors preserve registration', { skip: process.platform !== 'win32' }, async () => {
+  const files = await fixture();
+  try {
+    const foreign = path.join(files.root, 'other', '.native-host', `${HOST_NAME}.json`);
+    await mkdir(path.join(files.root, 'other'));
+    for (const statPath of [undefined, async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); }]) {
+      const mock = mockCommands({ 32: foreign });
+      await assert.rejects(setupNative({ extensionId: ID }, dependencies(files.root, mock.run, statPath ? { statPath } : {})), /別のフォルダー/);
+      assert.equal(mock.registry.get('32'), foreign);
+      assert.ok(!mock.calls.some(call => ['add', 'delete'].includes(call.args[0])));
+    }
+  } finally { await files.cleanup(); }
+});
+
+test('stale registration is preserved when compilation fails or the old workspace reappears', { skip: process.platform !== 'win32' }, async () => {
+  const files = await fixture();
+  try {
+    const oldWorkspace = path.join(files.root, 'deleted');
+    const stale = path.join(oldWorkspace, '.native-host', `${HOST_NAME}.json`);
+    const failed = mockCommands({ 32: stale, 64: stale }, { compileFails: true });
+    await assert.rejects(setupNative({ extensionId: ID }, dependencies(files.root, failed.run)), /ランチャーの作成に失敗/);
+    assert.equal(failed.registry.get('32'), stale);
+    assert.equal(failed.registry.get('64'), stale);
+    const mock = mockCommands({ 32: stale, 64: stale });
+    const run = async (command, args) => {
+      const result = await mock.run(command, args);
+      if (args.includes('/target:winexe')) await mkdir(oldWorkspace);
+      return result;
+    };
+    await assert.rejects(setupNative({ extensionId: ID }, dependencies(files.root, run)), /準備中に別の登録/);
+    assert.equal(mock.registry.get('32'), stale);
+    assert.equal(mock.registry.get('64'), stale);
+  } finally { await files.cleanup(); }
+});
+
+test('setup stops if a different registration appears during compilation', { skip: process.platform !== 'win32' }, async () => {
+  const files = await fixture();
+  try {
+    const stale = path.join(files.root, 'deleted', '.native-host', `${HOST_NAME}.json`);
+    const replacement = path.join(files.root, 'new registration', '.native-host', `${HOST_NAME}.json`);
+    const mock = mockCommands({ 32: stale });
+    const run = async (command, args) => {
+      const result = await mock.run(command, args);
+      if (args.includes('/target:winexe')) mock.registry.set('32', replacement);
+      return result;
+    };
+    await assert.rejects(setupNative({ extensionId: ID }, dependencies(files.root, run)), /準備中に別の登録/);
+    assert.equal(mock.registry.get('32'), replacement);
+    assert.ok(!mock.calls.some(call => ['add', 'delete'].includes(call.args[0])));
+  } finally { await files.cleanup(); }
+});
+
+test('setup preserves registrations when the drive is unavailable', { skip: process.platform !== 'win32' }, async () => {
+  const files = await fixture();
+  try {
+    const foreign = 'Z:\\old-workspace\\.native-host\\com.backlog_ai.reply.json';
+    const mock = mockCommands({ 32: foreign });
+    const statPath = async () => { throw Object.assign(new Error('missing drive'), { code: 'ENOENT' }); };
+    await assert.rejects(setupNative({ extensionId: ID }, dependencies(files.root, mock.run, { statPath })), /別のフォルダー/);
+    assert.equal(mock.registry.get('32'), foreign);
   } finally { await files.cleanup(); }
 });
 
